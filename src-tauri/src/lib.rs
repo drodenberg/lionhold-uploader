@@ -17,11 +17,15 @@ use tauri_plugin_updater::UpdaterExt;
 const SITE: &str = "https://armoryhall.app";
 const ADDON_TOC: &str = include_str!("../../addon/LionholdExport/LionholdExport_Forever.toc");
 const ADDON_LUA: &str = include_str!("../../addon/LionholdExport/LionholdExport.lua");
+const ADDON_GOALS_UI: &str = include_str!("../../addon/LionholdExport/ArmoryHallGoalsUI.lua");
 // Kept from the Lionhold days: changing it would lose every saved upload key.
 const KEYRING_SERVICE: &str = "Lionhold Uploader";
 const KEYRING_USER: &str = "upload-key";
 const CHECK_EVERY: Duration = Duration::from_secs(15);
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const GOALS_EVERY: Duration = Duration::from_secs(10 * 60);
+const GOALS_FILE: &str = "ArmoryHallGoals.lua";
+const EMPTY_GOALS: &str = "-- Written by the Armory Hall Uploader: your tracked gear goals from armoryhall.app.\nArmoryHallGoals = { characters = {} }\n";
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct Config {
@@ -171,9 +175,17 @@ fn addon_version(toc: &str) -> Option<String> {
     toc.lines().find_map(|l| l.strip_prefix("## Version:").map(|v| v.trim().to_string()))
 }
 
+fn addon_dir(wow: &Path) -> PathBuf {
+    forever(wow).join("Interface").join("AddOns").join("LionholdExport")
+}
+
 /// Installs or updates the bundled addon. Only writes when the installed version differs.
 fn ensure_addon(wow: &Path) -> String {
-    let target = forever(wow).join("Interface").join("AddOns").join("LionholdExport");
+    let target = addon_dir(wow);
+    // The goals file is listed in the addon's TOC; give it a placeholder until the first goals sync.
+    if !target.join(GOALS_FILE).exists() {
+        let _ = fs::create_dir_all(&target).and_then(|_| fs::write(target.join(GOALS_FILE), EMPTY_GOALS));
+    }
     let bundled = addon_version(ADDON_TOC).unwrap_or_default();
     let installed = fs::read_to_string(target.join("LionholdExport_Forever.toc"))
         .ok()
@@ -183,7 +195,8 @@ fn ensure_addon(wow: &Path) -> String {
     }
     let result = fs::create_dir_all(&target)
         .and_then(|_| fs::write(target.join("LionholdExport_Forever.toc"), ADDON_TOC))
-        .and_then(|_| fs::write(target.join("LionholdExport.lua"), ADDON_LUA));
+        .and_then(|_| fs::write(target.join("LionholdExport.lua"), ADDON_LUA))
+        .and_then(|_| fs::write(target.join("ArmoryHallGoalsUI.lua"), ADDON_GOALS_UI));
     match result {
         Ok(_) if installed.is_some() => format!("Addon updated to {bundled}. Reload the game to use it."),
         Ok(_) => format!("Addon {bundled} installed. Restart the game if it's open."),
@@ -273,6 +286,117 @@ async fn sync_once(app: &AppHandle, force: bool) {
         update_config(app, |c| c.last_message = Some(message));
     }
     emit_status(app);
+}
+
+// ---------- gear goals for the in-game window ----------
+
+#[derive(Deserialize)]
+struct GoalItem {
+    id: u64,
+    name: String,
+    #[serde(default)]
+    quality: String,
+    #[serde(default)]
+    slot: String,
+    #[serde(default)]
+    level: u64,
+    #[serde(default)]
+    r#where: String,
+}
+
+#[derive(Deserialize)]
+struct GoalGuide {
+    title: String,
+    items: Vec<GoalItem>,
+}
+
+#[derive(Deserialize)]
+struct GoalCharacter {
+    name: String,
+    guid: Option<String>,
+    guides: Vec<GoalGuide>,
+}
+
+#[derive(Deserialize)]
+struct GoalsResponse {
+    characters: Vec<GoalCharacter>,
+}
+
+/// A Lua string literal. Everything is escaped, so text from a guide can never become code.
+fn lua_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if (c as u32) < 32 => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn goals_lua(goals: &GoalsResponse) -> String {
+    let mut lua = String::from("-- Written by the Armory Hall Uploader: your tracked gear goals from armoryhall.app.\n-- It's replaced on every sync, so edit goals on the site.\nArmoryHallGoals = { characters = {\n");
+    for c in &goals.characters {
+        lua.push_str(&format!(
+            "  {{ name = {}, guid = {}, guides = {{\n",
+            lua_str(&c.name.to_lowercase()),
+            c.guid.as_deref().map(lua_str).unwrap_or_else(|| "nil".into())
+        ));
+        for g in &c.guides {
+            lua.push_str(&format!("    {{ title = {}, items = {{\n", lua_str(&g.title)));
+            for i in &g.items {
+                lua.push_str(&format!(
+                    "      {{ id = {}, name = {}, quality = {}, slot = {}, level = {}, where = {} }},\n",
+                    i.id,
+                    lua_str(&i.name),
+                    lua_str(&i.quality),
+                    lua_str(&i.slot),
+                    i.level,
+                    lua_str(&i.r#where)
+                ));
+            }
+            lua.push_str("    } },\n");
+        }
+        lua.push_str("  } },\n");
+    }
+    lua.push_str("} }\n");
+    lua
+}
+
+/// Fetches the player's tracked gear goals and writes them into the addon, where the game reads them at login or
+/// /reload. Only rewrites the file when the goals changed.
+async fn sync_goals(app: &AppHandle) {
+    let cfg = config(app);
+    let (Some(wow), Some(key)) = (cfg.wow_dir.clone(), upload_key()) else { return };
+    let Ok(r) = http().get(format!("{SITE}/api/uploader/goals")).bearer_auth(&key).send().await else { return };
+    if !r.status().is_success() {
+        return;
+    }
+    let Ok(goals) = r.json::<GoalsResponse>().await else { return };
+    let lua = goals_lua(&goals);
+    let path = addon_dir(&wow).join(GOALS_FILE);
+    if fs::read_to_string(&path).ok().as_deref() == Some(lua.as_str()) {
+        return;
+    }
+    if fs::create_dir_all(addon_dir(&wow)).and_then(|_| fs::write(&path, &lua)).is_ok() {
+        let guides: usize = goals.characters.iter().map(|c| c.guides.len()).sum();
+        let message = if guides == 0 {
+            "No gear goals tracked. Track a guide on armoryhall.app to see it in game.".to_string()
+        } else {
+            format!(
+                "Gear goals updated: {guides} guide{} on {} character{}. Type /reload in game to see them.",
+                if guides == 1 { "" } else { "s" },
+                goals.characters.len(),
+                if goals.characters.len() == 1 { "" } else { "s" }
+            )
+        };
+        update_config(app, |c| c.last_message = Some(message));
+        emit_status(app);
+    }
 }
 
 #[derive(Deserialize)]
@@ -374,6 +498,7 @@ fn set_wow_dir(app: AppHandle, path: String) -> Result<Status, String> {
 #[tauri::command]
 async fn upload_now(app: AppHandle) -> Status {
     sync_once(&app, true).await;
+    sync_goals(&app).await;
     status(&app)
 }
 
@@ -470,6 +595,7 @@ async fn connect(app: AppHandle) -> Result<String, String> {
         }
         update_config(&handle, |c| c.last_message = Some(result));
         sync_once(&handle, true).await;
+        sync_goals(&handle).await;
         emit_status(&handle);
     });
     Ok(code)
@@ -512,8 +638,13 @@ async fn background(app: AppHandle) {
         }
     }
     emit_status(&app);
+    let mut goals_at = SystemTime::UNIX_EPOCH;
     loop {
         sync_once(&app, false).await;
+        if goals_at.elapsed().map(|e| e >= GOALS_EVERY).unwrap_or(true) {
+            sync_goals(&app).await;
+            goals_at = SystemTime::now();
+        }
         tokio_sleep(CHECK_EVERY).await;
     }
 }
@@ -641,7 +772,10 @@ pub fn run() {
                     }
                     "upload" => {
                         let h = app.clone();
-                        tauri::async_runtime::spawn(async move { sync_once(&h, true).await });
+                        tauri::async_runtime::spawn(async move {
+                            sync_once(&h, true).await;
+                            sync_goals(&h).await;
+                        });
                     }
                     "site" => {
                         let _ = tauri_plugin_opener::open_url(SITE, None::<&str>);

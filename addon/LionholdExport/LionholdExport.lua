@@ -312,6 +312,8 @@ SlashCmdList.LIONHOLD = function(msg)
   msg = (msg or ""):lower():match("^%s*(.-)%s*$")
   if msg == "export" then
     showExport()
+  elseif msg == "goals" or msg == "goal" then
+    if ArmoryHallGoals_Toggle then ArmoryHallGoals_Toggle() end
   elseif msg == "debug" then
     local api = (C_Container and C_Container.GetContainerItemInfo) and "C_Container" or (GetContainerItemInfo and "global" or "none")
     local sizes = {}
@@ -332,6 +334,7 @@ SlashCmdList.LIONHOLD = function(msg)
     if c and not c.bankAt then
       print("Visit a banker once on this character so its bank is included.")
     end
+    print("Type |cffffffff/armoryhall goals|r to see the gear goals you track on armoryhall.app.")
     print("Type |cffffffff/armoryhall export|r to copy your data, or upload the SavedVariables file at armoryhall.app/me/bags after logging out.")
   end
 end

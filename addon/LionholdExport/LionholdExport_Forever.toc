@@ -1,8 +1,10 @@
 ## Interface: 16001
 ## Title: Armory Hall
-## Notes: Saves your bags, bank and equipped gear so you can upload them to Armory Hall (armoryhall.app). Type /armoryhall.
+## Notes: Saves your bags, bank and equipped gear for Armory Hall (armoryhall.app), and shows the gear goals you track there. Type /armoryhall.
 ## Author: Armory Hall
-## Version: 1.0.4
+## Version: 1.1.0
 ## SavedVariables: LionholdExportDB
 
+ArmoryHallGoals.lua
 LionholdExport.lua
+ArmoryHallGoalsUI.lua
