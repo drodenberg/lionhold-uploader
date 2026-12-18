@@ -3,7 +3,7 @@
 --   * pasted: "Copy for addon" on the site gives an "AHR1:" string; /armoryhall raid opens a box to paste it into.
 --   * synced: the Armory Hall Uploader writes saved lineups into ArmoryHallRaidPlans.lua, read at login and /reload.
 -- Invites, whispers and group moves only ever happen from a button click, and never in combat. The panel shows one main
--- button at a time: "Invite 12 people" while people are missing, then "Sort groups", then "All set".
+-- button at a time: "Invite 12 people" while people are missing, then "Sort groups", then "All set: everyone is in place".
 
 local GOLD = "|cffd4a84a"
 local FORMAT = "AHR1"
@@ -129,14 +129,22 @@ end
 
 -- ---------- who is where ----------
 
+-- string.lower only handles A-Z, so fold the Latin-1 capitals (AE, O-slash, U-umlaut, ...) by hand: a plan typed as
+-- "ælfrida" must match "Ælfrida" in the roster. UTF-8 capitals are C3 80-9E (except C3 97, the multiplication sign).
+local function fold(text)
+  return (text:lower():gsub("\195([\128-\158])", function(c)
+    if c ~= "\151" then return "\195" .. string.char(c:byte() + 32) end
+  end))
+end
+
 local function key(name)
   if not name then return nil end
   local short = Ambiguate and Ambiguate(name, "none") or name
-  return (short:match("^[^-]+") or short):lower()
+  return fold(short:match("^[^-]+") or short)
 end
 
 local function planKey(p)
-  return p.name:lower()
+  return fold(p.name)
 end
 
 -- The full name to invite or whisper: "Name", or "Name-Realm" for another realm.
@@ -269,7 +277,8 @@ local function inviteMissing()
   -- Alone, a party holds 4 more. Invite those; the rest go out once it becomes a raid.
   local room = math.huge
   if pl.size > 5 and not inGroup then room = 4 end
-  if pl.size <= 5 then room = 5 - math.max(GetNumGroupMembers() or 0, 1) end
+  -- A 5-man plan only has to fit in a party; inside a raid there is no 5 person limit.
+  if pl.size <= 5 and not (IsInRaid and IsInRaid()) then room = 5 - math.max(GetNumGroupMembers() or 0, 1) end
   local list = invitable(pl, group)
   local sent = {}
   for _, p in ipairs(list) do
@@ -296,6 +305,8 @@ local function inviteNextSub()
   if not canLead() then return say("only the group leader (or a raid assistant) can invite.") end
   readGuild()
   local group = readGroup()
+  -- A full party can't take a 6th person: make it a raid first, as Invite does.
+  if pl.size > 5 and IsInGroup and IsInGroup() and not IsInRaid() and UnitIsGroupLeader("player") and (GetNumGroupMembers() or 0) >= 5 then convert() end
   for _, s in ipairs(pl.subs or {}) do
     local k = planKey(s)
     if not group[k] and guild[k] ~= false and not recentlyInvited(k) then
@@ -403,6 +414,29 @@ local function whisperMissing()
   say(#sent > 0 and ("whispered " .. table.concat(sent, ", ") .. ".") or "nobody online is missing.")
 end
 
+-- Planned people who are not in the group at all (offline, not in the guild, not asked yet).
+local function absentCount(pl, group)
+  local n = 0
+  for _, p in ipairs(pl.players) do
+    if not group[planKey(p)] then n = n + 1 end
+  end
+  return n
+end
+
+-- The finished state's button: asks the guild roster again and says in the status line where things stand.
+local function recheck()
+  local pl = plan()
+  if not pl then return end
+  askGuild()
+  readGuild()
+  local absent = absentCount(pl, readGroup())
+  if absent == 0 then
+    say("all set. Everyone in the plan is in their group. Nothing to invite or move.")
+  else
+    say("everyone available is in place. " .. absent .. (absent == 1 and " person in the plan is" or " people in the plan are") .. " not here.")
+  end
+end
+
 -- The one thing to do next: label, whether it can be pressed, and what it does.
 local function nextStep(pl, group)
   if sorting then return "Sorting groups...", false end
@@ -411,7 +445,10 @@ local function nextStep(pl, group)
   local off = misplaced(pl, group)
   if off > 0 then return "Sort groups (" .. off .. " to move)", true, sortGroups end
   if waiting > 0 then return "Waiting for " .. waiting .. " to accept", false end
-  if IsInRaid and IsInRaid() then return "All set", false end
+  if IsInRaid and IsInRaid() then
+    if absentCount(pl, group) == 0 then return "All set: everyone is in place", true, recheck end
+    return "Everyone available is in place", true, recheck
+  end
   return "Everyone available is here", false
 end
 

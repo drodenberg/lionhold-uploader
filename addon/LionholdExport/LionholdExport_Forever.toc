@@ -2,7 +2,7 @@
 ## Title: Armory Hall
 ## Notes: Saves your bags, bank and equipped gear for Armory Hall (armoryhall.app), your flight paths and last position for the map, shows the gear goals you track there, and brings raid lineups from the raid builder into the game. Type /armoryhall.
 ## Author: Armory Hall
-## Version: 1.4.0
+## Version: 1.4.1
 ## SavedVariables: LionholdExportDB
 
 ArmoryHallGoals.lua
