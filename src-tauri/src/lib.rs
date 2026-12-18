@@ -18,6 +18,7 @@ const SITE: &str = "https://armoryhall.app";
 const ADDON_TOC: &str = include_str!("../../addon/LionholdExport/LionholdExport_Forever.toc");
 const ADDON_LUA: &str = include_str!("../../addon/LionholdExport/LionholdExport.lua");
 const ADDON_GOALS_UI: &str = include_str!("../../addon/LionholdExport/ArmoryHallGoalsUI.lua");
+const ADDON_RAID_UI: &str = include_str!("../../addon/LionholdExport/ArmoryHallRaidUI.lua");
 // Kept from the Lionhold days: changing it would lose every saved upload key.
 const KEYRING_SERVICE: &str = "Lionhold Uploader";
 const KEYRING_USER: &str = "upload-key";
@@ -26,6 +27,10 @@ const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const GOALS_EVERY: Duration = Duration::from_secs(10 * 60);
 const GOALS_FILE: &str = "ArmoryHallGoals.lua";
 const EMPTY_GOALS: &str = "-- Written by the Armory Hall Uploader: your tracked gear goals from armoryhall.app.\nArmoryHallGoals = { characters = {} }\n";
+/// Saved raid lineups change while a leader is preparing a raid, so they're checked more often than goals.
+const RAID_EVERY: Duration = Duration::from_secs(60);
+const RAID_FILE: &str = "ArmoryHallRaidPlans.lua";
+const EMPTY_RAID: &str = "-- Written by the Armory Hall Uploader: raid lineups you saved on armoryhall.app.\nArmoryHallRaidPlans = { plans = {} }\n";
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct Config {
@@ -186,6 +191,10 @@ fn ensure_addon(wow: &Path) -> String {
     if !target.join(GOALS_FILE).exists() {
         let _ = fs::create_dir_all(&target).and_then(|_| fs::write(target.join(GOALS_FILE), EMPTY_GOALS));
     }
+    // Same for saved raid lineups. These are data files the game only reads; SavedVariables would be overwritten.
+    if !target.join(RAID_FILE).exists() {
+        let _ = fs::create_dir_all(&target).and_then(|_| fs::write(target.join(RAID_FILE), EMPTY_RAID));
+    }
     let bundled = addon_version(ADDON_TOC).unwrap_or_default();
     let installed = fs::read_to_string(target.join("LionholdExport_Forever.toc"))
         .ok()
@@ -196,7 +205,8 @@ fn ensure_addon(wow: &Path) -> String {
     let result = fs::create_dir_all(&target)
         .and_then(|_| fs::write(target.join("LionholdExport_Forever.toc"), ADDON_TOC))
         .and_then(|_| fs::write(target.join("LionholdExport.lua"), ADDON_LUA))
-        .and_then(|_| fs::write(target.join("ArmoryHallGoalsUI.lua"), ADDON_GOALS_UI));
+        .and_then(|_| fs::write(target.join("ArmoryHallGoalsUI.lua"), ADDON_GOALS_UI))
+        .and_then(|_| fs::write(target.join("ArmoryHallRaidUI.lua"), ADDON_RAID_UI));
     match result {
         Ok(_) if installed.is_some() => format!("Addon updated to {bundled}. Reload the game to use it."),
         Ok(_) => format!("Addon {bundled} installed. Restart the game if it's open."),
@@ -399,6 +409,132 @@ async fn sync_goals(app: &AppHandle) {
     }
 }
 
+// ---------- saved raid lineups for the in-game raid panel ----------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RaidPlayer {
+    group: u8,
+    slot: u8,
+    name: String,
+    #[serde(default)]
+    realm: String,
+    role: String,
+    #[serde(default)]
+    class_token: String,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RaidSub {
+    name: String,
+    #[serde(default)]
+    realm: String,
+    role: String,
+    #[serde(default)]
+    class_token: String,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RaidPlan {
+    id: String,
+    name: String,
+    size: u8,
+    #[serde(default)]
+    guild: String,
+    #[serde(default)]
+    updated_at: u64,
+    players: Vec<RaidPlayer>,
+    #[serde(default)]
+    subs: Vec<RaidSub>,
+}
+
+#[derive(Deserialize)]
+struct RaidPlansResponse {
+    plans: Vec<RaidPlan>,
+}
+
+fn raid_lua(plans: &RaidPlansResponse) -> String {
+    let mut lua = String::from("-- Written by the Armory Hall Uploader: raid lineups you saved on armoryhall.app.\n-- It's replaced on every sync, so edit lineups on the site.\nArmoryHallRaidPlans = { plans = {\n");
+    for p in plans.plans.iter().filter(|p| matches!(p.size, 5 | 10 | 20 | 40)) {
+        lua.push_str(&format!(
+            "  {{ id = {}, name = {}, size = {}, guild = {}, savedAt = {}, players = {{\n",
+            lua_str(&p.id),
+            lua_str(&p.name),
+            p.size,
+            lua_str(&p.guild),
+            p.updated_at
+        ));
+        for pl in &p.players {
+            if !(1..=8).contains(&pl.group) || !(1..=5).contains(&pl.slot) || !matches!(pl.role.as_str(), "tank" | "heal" | "dps") {
+                continue;
+            }
+            let class: String = pl.class_token.chars().filter(|c| c.is_ascii_uppercase()).collect();
+            lua.push_str(&format!(
+                "    {{ group = {}, slot = {}, name = {}, realm = {}, role = {}, class = {}, note = {} }},\n",
+                pl.group,
+                pl.slot,
+                lua_str(&pl.name),
+                lua_str(&pl.realm),
+                lua_str(&pl.role),
+                lua_str(&class),
+                lua_str(&pl.note)
+            ));
+        }
+        lua.push_str("  }, subs = {\n");
+        let mut order = 0;
+        for sub in p.subs.iter().filter(|s| matches!(s.role.as_str(), "tank" | "heal" | "dps")).take(40) {
+            order += 1;
+            let class: String = sub.class_token.chars().filter(|c| c.is_ascii_uppercase()).collect();
+            lua.push_str(&format!(
+                "    {{ order = {}, name = {}, realm = {}, role = {}, class = {}, note = {} }},\n",
+                order,
+                lua_str(&sub.name),
+                lua_str(&sub.realm),
+                lua_str(&sub.role),
+                lua_str(&class),
+                lua_str(&sub.note)
+            ));
+        }
+        lua.push_str("  } },\n");
+    }
+    lua.push_str("} }\n");
+    lua
+}
+
+/// Fetches the player's saved raid lineups and writes them into the addon (ArmoryHallRaidPlans.lua), read by the game at
+/// login or /reload. Only rewrites the file when the lineups changed.
+async fn sync_raid_plans(app: &AppHandle) {
+    let cfg = config(app);
+    let (Some(wow), Some(key)) = (cfg.wow_dir.clone(), upload_key()) else { return };
+    let Ok(r) = http().get(format!("{SITE}/api/uploader/raid-plans")).bearer_auth(&key).send().await else { return };
+    if !r.status().is_success() {
+        return;
+    }
+    let Ok(plans) = r.json::<RaidPlansResponse>().await else { return };
+    let lua = raid_lua(&plans);
+    let path = addon_dir(&wow).join(RAID_FILE);
+    if fs::read_to_string(&path).ok().as_deref() == Some(lua.as_str()) {
+        return;
+    }
+    if fs::create_dir_all(addon_dir(&wow)).and_then(|_| fs::write(&path, &lua)).is_ok() {
+        // An empty list only replaces the placeholder; it isn't news worth the status line.
+        let n = plans.plans.len();
+        if n > 0 {
+            let message = format!(
+                "Raid lineups updated: {n} saved. Type /reload in game, then /armoryhall raid."
+            );
+            update_config(app, |c| c.last_message = Some(message));
+            emit_status(app);
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StartResponse {
@@ -499,6 +635,7 @@ fn set_wow_dir(app: AppHandle, path: String) -> Result<Status, String> {
 async fn upload_now(app: AppHandle) -> Status {
     sync_once(&app, true).await;
     sync_goals(&app).await;
+    sync_raid_plans(&app).await;
     status(&app)
 }
 
@@ -596,6 +733,7 @@ async fn connect(app: AppHandle) -> Result<String, String> {
         update_config(&handle, |c| c.last_message = Some(result));
         sync_once(&handle, true).await;
         sync_goals(&handle).await;
+        sync_raid_plans(&handle).await;
         emit_status(&handle);
     });
     Ok(code)
@@ -639,11 +777,16 @@ async fn background(app: AppHandle) {
     }
     emit_status(&app);
     let mut goals_at = SystemTime::UNIX_EPOCH;
+    let mut raid_at = SystemTime::UNIX_EPOCH;
     loop {
         sync_once(&app, false).await;
         if goals_at.elapsed().map(|e| e >= GOALS_EVERY).unwrap_or(true) {
             sync_goals(&app).await;
             goals_at = SystemTime::now();
+        }
+        if raid_at.elapsed().map(|e| e >= RAID_EVERY).unwrap_or(true) {
+            sync_raid_plans(&app).await;
+            raid_at = SystemTime::now();
         }
         tokio_sleep(CHECK_EVERY).await;
     }
@@ -775,6 +918,7 @@ pub fn run() {
                         tauri::async_runtime::spawn(async move {
                             sync_once(&h, true).await;
                             sync_goals(&h).await;
+                            sync_raid_plans(&h).await;
                         });
                     }
                     "site" => {
